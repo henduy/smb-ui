@@ -14,8 +14,8 @@ The interface is currently in German.
 - **Safe saves**: every configuration is validated with `testparm -s`
   before being written, a timestamped backup is created, file permissions
   are preserved, and the new file is moved into place atomically.
-- **Root handling**: if the app is not started as root, it asks for the
-  root password and relaunches itself via `sudo`. If it is started with
+- **Root handling**: if the app is not started as root, it asks for your
+  sudo password and relaunches itself via `sudo`. If it is started with
   `sudo python3 smb-ui.py` directly, it restores the desktop session
   environment that `sudo` strips, so the window still appears.
 - **Native look and feel**: uses the system Qt style and palette; no custom
@@ -76,7 +76,7 @@ Run the application with Python:
 python3 smb-ui.py
 ```
 
-You will be prompted for the root password and the app restarts with
+You will be prompted for your sudo password and the app restarts with
 administrator privileges. Alternatively, start it directly as root:
 
 ```bash
@@ -94,10 +94,13 @@ of `smb-ui.py` (default: `/etc/samba/smb.conf`).
 
 ## Notes on privileges
 
-- The root password is read with a masked Qt input dialog and passed to
+- The sudo password is read with a masked Qt input dialog and passed to
   `sudo` through standard input only. It is never written to the command
   line, an environment variable, disk, or logs.
 - Use only on machines where you are authorized to administer Samba.
+- The editor loads/saves `smb.conf` via Python's INI parser. Comments and
+  formatting may not be preserved; a timestamped backup is created before
+  each save.
 
 ## License
 

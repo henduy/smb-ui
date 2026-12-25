@@ -53,10 +53,16 @@ def _ensure_libgthread_alias():
         except OSError:
             pass
 
-    compat_dir = Path(tempfile.gettempdir()) / (
-        f"smb-ui-gthread-{os.getuid()}"
-    )
-    compat_dir.mkdir(parents=True, exist_ok=True)
+    base_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+    compat_dir = base_dir / f"smb-ui-gthread-{os.getuid()}"
+    compat_dir.mkdir(mode=0o700, exist_ok=True)
+    try:
+        os.chmod(compat_dir, 0o700)
+    except OSError:
+        pass
+    if compat_dir.is_symlink() or not compat_dir.is_dir():
+        return
+
     alias = compat_dir / "libgthread-2.0.so.0"
 
     # The loader will not chase a relative symlink for a library soname,
@@ -148,7 +154,7 @@ from PySide6.QtCore import Qt  # noqa: E402
 
 
 def _require_root():
-    """Ask for the root password and relaunch the app with root rights."""
+    """Ask for the sudo password and relaunch the app with root rights."""
     if os.geteuid() == 0:
         return
 
@@ -156,7 +162,7 @@ def _require_root():
         None,
         "Administratorrechte erforderlich",
         "Zum Ändern der Samba-Konfiguration werden Root-Rechte "
-        "benötigt.\nBitte das Root-Passwort eingeben:",
+        "benötigt.\nBitte Ihr Passwort für sudo eingeben:",
         QLineEdit.EchoMode.Password,
     )
     if not ok:
@@ -189,7 +195,11 @@ def _require_root():
         process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+        )
+        _stdout, stderr_bytes = process.communicate(
+            input=(password + "\n").encode("utf-8")
         )
     except OSError as exc:
         QMessageBox.critical(
@@ -197,23 +207,12 @@ def _require_root():
             f"sudo konnte nicht gestartet werden:\n{exc}"
         )
         sys.exit(1)
-
-    try:
-        try:
-            process.stdin.write((password + "\n").encode("utf-8"))
-            process.stdin.flush()
-        except OSError:
-            # sudo may have exited immediately (e.g. missing sudoers
-            # entry); the error is reported below from its stderr.
-            pass
     finally:
-        process.stdin.close()
-    del password
+        password = ""
 
-    stderr = process.stderr.read().decode("utf-8", errors="replace")
-    returncode = process.wait()
-    if returncode != 0:
-        details = stderr.strip() or f"Exit-Code {returncode}"
+    if process.returncode != 0:
+        details = stderr_bytes.decode("utf-8", errors="replace").strip()
+        details = details or f"Exit-Code {process.returncode}"
         QMessageBox.critical(
             None,
             "Root-Rechte fehlgeschlagen",
@@ -397,7 +396,13 @@ class SambaConfig:
         self.config.optionxform = str
 
         if os.path.exists(self.filename):
-            self.config.read(self.filename, encoding="utf-8")
+            try:
+                with open(self.filename, encoding="utf-8") as handle:
+                    self.config.read_file(handle)
+            except (OSError, configparser.Error) as exc:
+                raise RuntimeError(
+                    f"Konfiguration konnte nicht gelesen werden: {exc}"
+                ) from exc
 
     def sections(self):
         return ["global"] + [
@@ -422,6 +427,22 @@ class SambaConfig:
             raise ValueError("Diese Freigabe existiert bereits.")
 
         self.config.add_section(name)
+
+    def rename_section(self, old_name, new_name):
+        if old_name.lower() == "global" or new_name.lower() == "global":
+            raise ValueError("Global kann nicht umbenannt werden.")
+        if not self.config.has_section(old_name):
+            raise ValueError("Abschnitt nicht gefunden.")
+        if old_name == new_name:
+            return
+        if self.config.has_section(new_name):
+            raise ValueError("Eine Freigabe mit diesem Namen existiert bereits.")
+
+        options = dict(self.get_options(old_name))
+        self.config.remove_section(old_name)
+        self.config.add_section(new_name)
+        for key, value in options.items():
+            self.config.set(new_name, key, value if value else None)
 
     def delete_section(self, name):
         if name.lower() == "global":
@@ -458,20 +479,30 @@ class SambaConfig:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 self.config.write(f)
 
-            # Vorhandene Dateirechte übernehmen
+            # Vorhandene Dateirechte übernehmen, sonst sicheren Default setzen
             if filename.exists():
                 shutil.copystat(filename, temp_name)
+            else:
+                os.chmod(temp_name, 0o644)
 
             # Samba-Konfiguration validieren
-            result = subprocess.run(
-                ["testparm", "-s", temp_name],
-                capture_output=True,
-                text=True
-            )
+            try:
+                result = subprocess.run(
+                    ["testparm", "-s", temp_name],
+                    capture_output=True,
+                    text=True
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    "'testparm' wurde nicht gefunden. Bitte die Samba-Tools "
+                    "installieren, damit die Konfiguration vor dem Speichern "
+                    "geprüft werden kann."
+                ) from exc
 
             if result.returncode != 0:
                 raise RuntimeError(
-                    result.stderr or result.stdout
+                    (result.stderr or result.stdout).strip()
+                    or "testparm hat die Konfiguration abgelehnt."
                 )
 
             # Backup erstellen
@@ -701,10 +732,13 @@ class SambaManager(QMainWindow):
                     if key not in new_options:
                         options.pop(key, None)
 
-                self.samba.delete_section(section)
-                self.samba.add_section(new_name)
+                self.samba.rename_section(section, new_name)
+                for key in list(self.samba.get_options(new_name).keys()):
+                    if key not in options:
+                        self.samba.delete_option(new_name, key)
                 for key, value in options.items():
                     self.samba.set_option(new_name, key, value)
+                section = new_name
             else:
                 for key in GUIDED_SHARE_OPTIONS:
                     if key not in new_options:
@@ -826,10 +860,13 @@ class SambaManager(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
 
-        self.samba.delete_option(
-            self.current_section, key
-        )
-        self.select_section(self.current_section)
+        try:
+            self.samba.delete_option(
+                self.current_section, key
+            )
+            self.select_section(self.current_section)
+        except Exception as e:
+            self.error(str(e))
 
     def reload(self):
         answer = QMessageBox.question(
