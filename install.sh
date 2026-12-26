@@ -7,15 +7,57 @@ VENV_DIR="$INSTALL_DIR/.venv"
 BIN_LINK="/usr/local/bin/$APP_NAME"
 DOC_DIR="/usr/share/doc/$APP_NAME"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 SRC_APP="$SCRIPT_DIR/smb-ui.py"
 SRC_REQ="$SCRIPT_DIR/requirements.txt"
 SRC_README="$SCRIPT_DIR/README.md"
 SRC_LICENSE="$SCRIPT_DIR/LICENSE"
 
+# Refuse to elevate a script from a checkout other local users can modify.
+if [[ -L "$SCRIPT_PATH" ]]; then
+    echo "Error: the installer must not be a symlink: $SCRIPT_PATH" >&2
+    exit 1
+fi
+SCRIPT_MODE="$(stat -c %a "$SCRIPT_DIR")"
+if (( (8#$SCRIPT_MODE & 022) != 0 )); then
+    echo "Error: source directory is writable by group or others: $SCRIPT_DIR" >&2
+    exit 1
+fi
+
 if [[ "$(id -u)" -ne 0 ]]; then
     echo "This installer needs root privileges. Re-running with sudo..." >&2
-    exec sudo "$0" "$@"
+    exec /usr/bin/sudo "$SCRIPT_PATH" "$@"
+fi
+
+require_safe_dir() {
+    local dir="$1"
+    local uid mode
+    if [[ -L "$dir" ]]; then
+        echo "Error: $dir must not be a symlink." >&2
+        exit 1
+    fi
+    if [[ ! -d "$dir" ]]; then
+        echo "Error: missing system directory: $dir" >&2
+        exit 1
+    fi
+    uid="$(stat -c %u "$dir")"
+    mode="$(stat -c %a "$dir")"
+    if [[ "$uid" -ne 0 ]] || (( (8#$mode & 022) != 0 )); then
+        echo "Error: $dir is not root-owned or is writable by others." >&2
+        exit 1
+    fi
+}
+
+require_safe_dir /opt
+require_safe_dir /usr/local/bin
+require_safe_dir /usr/share
+if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
+    if [[ -L "$INSTALL_DIR" ]]; then
+        echo "Error: $INSTALL_DIR is a symlink." >&2
+        exit 1
+    fi
+    require_safe_dir "$INSTALL_DIR"
 fi
 
 command -v python3 >/dev/null 2>&1 || {
@@ -48,15 +90,20 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
 fi
 
 echo "Installing Python dependencies..."
-"$VENV_DIR/bin/pip" install --upgrade pip
-"$VENV_DIR/bin/pip" install -r "$INSTALL_DIR/requirements.txt"
+"$VENV_DIR/bin/python" -m pip install \
+    --no-cache-dir --only-binary=:all: --require-hashes \
+    -r "$INSTALL_DIR/requirements.txt"
 
 echo "Creating launcher $BIN_LINK..."
-cat > "$BIN_LINK" <<EOF
+launcher_tmp="$(mktemp /usr/local/bin/.smb-ui-XXXXXX)"
+trap 'rm -f "$launcher_tmp"' EXIT
+cat > "$launcher_tmp" <<EOF
 #!/bin/sh
 exec "$VENV_DIR/bin/python" "$INSTALL_DIR/smb-ui.py" "\$@"
 EOF
-chmod 755 "$BIN_LINK"
+chmod 755 "$launcher_tmp"
+mv -f -T "$launcher_tmp" "$BIN_LINK"
+trap - EXIT
 
 if [[ -f "$SRC_README" || -f "$SRC_LICENSE" ]]; then
     install -d -m 755 "$DOC_DIR"
