@@ -40,7 +40,7 @@ The interface is currently in German.
 ## Installation
 
 ```bash
-git clone <your-repository-url>
+git clone https://github.com/henduy/smb-ui.git
 cd smb-ui
 
 python3 -m venv .venv
@@ -112,6 +112,8 @@ of `smb-ui.py` (default: `/etc/samba/smb.conf`).
   with random names and mode `0600` into `/var/backups/smb-ui` (`0700`,
   root-owned). Option values, including any secrets in `smb.conf`, are shown
   in plaintext in the editor.
+
+# AI test project
 
 ## License
 
